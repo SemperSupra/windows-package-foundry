@@ -1,6 +1,6 @@
 #requires -Version 5.1
 # Disposable hosted CI only. Builds a local, synthetic two-program package.
-param([ValidatePattern('^foundry-pair-fixture-[a-f0-9]{10}$')][string]$ReplayId)
+param([ValidatePattern('^foundry-pair-fixture-[a-f0-9]{10}$')][string]$ReplayId,[ValidateSet('Quarantine','Interrupt','Recover')][string]$Mode='Quarantine')
 $ErrorActionPreference='Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {throw 'Hosted CI only'}
 $id='foundry-pair-fixture-'+[guid]::NewGuid().ToString('N').Substring(0,10)
@@ -17,6 +17,7 @@ $expected=@{}
 $packages=@{}
 $ledger=Join-Path $root 'blocked.txt'
 $context=Join-Path $root 'fixture.xml'
+$journal=Join-Path $root 'pending.xml'
 function Read-Blocked {
   $blocked=@{}
   foreach ($line in [IO.File]::ReadAllLines($ledger)) {
@@ -98,6 +99,19 @@ function Invoke-IdleUpgrade {
   try {$lock=[IO.File]::Open($gate,'OpenOrCreate','ReadWrite','None')}
   catch [IO.IOException] {Write-Host 'DEFERRED';return}
   try {
+    if (Test-Path $journal) {
+      $pending=Import-Clixml $journal
+      if ($pending.previous -ne '1.3.0' -or $pending.current -ne '1.4.0') {throw 'unrecognized fixture journal'}
+      if ((Get-InstalledPair) -ne $pending.current) {throw 'unexpected recovery pair'}
+      $archive=Join-Path $pending.stage "$id.$($pending.previous).nupkg"
+      if ((Get-FileHash $archive).Hash -ne $packages[$pending.previous]) {throw 'recovery digest'}
+      Block-Version $packages[$pending.current]
+      Invoke-LocalChoco @('upgrade',$id,"--version=$($pending.previous)",'--allow-downgrade','-y',"--source=$($pending.stage)",'--no-progress')
+      Assert-Pair $pending.previous
+      Remove-Item $journal
+      Write-Host 'INTERRUPTED UPGRADE RECOVERED'
+      return
+    }
     $previous=Get-InstalledPair
     Assert-Pair $previous
     $current=$packages.Keys | Sort-Object {[version]$_} -Descending | Select-Object -First 1
@@ -111,6 +125,16 @@ function Invoke-IdleUpgrade {
       if (!(Test-Path $src)) {Write-Host 'MISSING PACKAGE';return}
       Copy-Item $src $stage
       if ((Get-FileHash (Join-Path $stage $name)).Hash -ne $packages[$v]) {Write-Host 'PACKAGE REJECTED';return}
+    }
+    if ($Mode -eq 'Interrupt') {
+      if ($previous -ne '1.3.0' -or $current -ne '1.4.0') {throw 'unexpected interruption fixture'}
+      $temp=Join-Path $root 'pending.new'
+      @{previous=$previous;current=$current;stage=$stage} | Export-Clixml $temp
+      Move-Item $temp $journal
+      Invoke-LocalChoco @('upgrade',$id,"--version=$current",'-y',"--source=$stage",'--no-progress')
+      if ((Get-InstalledPair) -ne $current) {throw 'interrupt setup failed'}
+      Write-Host 'EXIT BEFORE HEALTH CHECK'
+      exit 93
     }
     try {
       Invoke-LocalChoco @('upgrade',$id,"--version=$current",'-y',"--source=$stage",'--no-progress')
@@ -138,6 +162,16 @@ if ($ReplayId) {
   $state=Import-Clixml $context
   $expected=$state.expected
   $packages=$state.packages
+  if ($Mode -eq 'Interrupt') {
+    Invoke-IdleUpgrade
+    throw 'interruption not exercised'
+  }
+  if ($Mode -eq 'Recover') {
+    Invoke-IdleUpgrade
+    Assert-Pair '1.3.0'
+    if (Test-Path $journal) {throw 'journal retained'}
+    exit 0
+  }
   $script:Skipped=$false
   Invoke-IdleUpgrade
   if (!$script:Skipped) {throw 'quarantine did not survive restart'}
@@ -202,5 +236,18 @@ try {
 New-TestPair '1.3.0'
 Invoke-IdleUpgrade
 Assert-Pair '1.3.0'
+New-TestPair '1.4.0'
+@{packages=$packages;expected=$expected} | Export-Clixml $context
+& powershell.exe -NoProfile -NonInteractive -File $PSCommandPath -ReplayId $id -Mode Interrupt
+if ($LASTEXITCODE -ne 93 -or !(Test-Path $journal)) {throw 'interruption failed'}
+if ((Get-InstalledPair) -ne '1.4.0') {throw 'interruption not after install'}
+& powershell.exe -NoProfile -NonInteractive -File $PSCommandPath -ReplayId $id -Mode Recover
+if ($LASTEXITCODE -ne 0) {throw 'recovery failed'}
+Assert-Pair '1.3.0'
+Invoke-IdleUpgrade
+Assert-Pair '1.3.0'
+New-TestPair '1.5.0'
+Invoke-IdleUpgrade
+Assert-Pair '1.5.0'
 Remove-TestPair
 Write-Host 'PAIRED LIFECYCLE PASS'
