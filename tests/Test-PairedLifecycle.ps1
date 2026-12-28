@@ -12,6 +12,8 @@ New-Item $feed -ItemType Directory -Force | Out-Null
 Set-Content $marker 'keep'
 $compiler=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $expected=@{}
+$packages=@{}
+$rejected=@{}
 function Invoke-LocalChoco([string[]]$Arguments) {
   & choco @Arguments
   if ($LASTEXITCODE -ne 0) {throw "choco failed $LASTEXITCODE"}
@@ -53,8 +55,18 @@ class Fixture {
 "@
   Push-Location $dir
   try { Invoke-LocalChoco @('pack',$spec,"--output-directory=$feed",'--no-progress') } finally { Pop-Location }
+  $packages[$Version]=(Get-FileHash (Join-Path $feed "$id.$Version.nupkg")).Hash
+}
+function Get-InstalledPair {
+  $matchesFound=@(foreach($v in $packages.Keys) {
+    if ((Get-FileHash (Join-Path $lib 'first.exe')).Hash -eq $expected["first-$v"] -and
+        (Get-FileHash (Join-Path $lib 'second.exe')).Hash -eq $expected["second-$v"]) {$v}
+  })
+  if ($matchesFound.Count -ne 1) {throw 'unrecognized installed pair'}
+  return $matchesFound[0]
 }
 function Assert-Pair([string]$Version) {
+  if ((Get-InstalledPair) -ne $Version) {throw 'unexpected pair'}
   foreach ($role in 'first','second') {
     $file=Join-Path $lib "$role.exe"
     if ((Get-FileHash $file).Hash -ne $expected["$role-$Version"]) {throw 'digest mismatch'}
@@ -68,11 +80,22 @@ function Invoke-IdleUpgrade {
   try {$lock=[IO.File]::Open($gate,'OpenOrCreate','ReadWrite','None')}
   catch [IO.IOException] {Write-Host 'DEFERRED';return}
   try {
-    $previous=(& (Join-Path $lib 'first.exe')) -replace '^first-',''
+    $previous=Get-InstalledPair
     Assert-Pair $previous
-    Invoke-LocalChoco @('upgrade',$id,'-y',"--source=$feed",'--no-progress')
-    $current=(& (Join-Path $lib 'first.exe')) -replace '^first-',''
+    $current=$packages.Keys | Sort-Object {[version]$_} -Descending | Select-Object -First 1
+    if ([version]$current -le [version]$previous) {Write-Host 'NO CHANGE';return}
+    if ($rejected.ContainsKey($packages[$current])) {Write-Host 'QUARANTINED';return}
+    $stage=Join-Path $root ([guid]::NewGuid().ToString('N'))
+    New-Item $stage -ItemType Directory | Out-Null
+    foreach($v in @($current,$previous)){
+      $name="$id.$v.nupkg"
+      $src=Join-Path $feed $name
+      if (!(Test-Path $src)) {Write-Host 'MISSING PACKAGE';return}
+      Copy-Item $src $stage
+      if ((Get-FileHash (Join-Path $stage $name)).Hash -ne $packages[$v]) {Write-Host 'PACKAGE REJECTED';return}
+    }
     try {
+      Invoke-LocalChoco @('upgrade',$id,"--version=$current",'-y',"--source=$stage",'--no-progress')
       Assert-Pair $current
       foreach ($member in 'first','second') {
         & (Join-Path $lib "$member.exe") --health
@@ -80,7 +103,8 @@ function Invoke-IdleUpgrade {
       }
     } catch {
       $reason=$_.Exception.Message
-      Invoke-LocalChoco @('upgrade',$id,"--version=$previous",'--allow-downgrade','-y',"--source=$feed",'--no-progress')
+      $rejected[$packages[$current]]=$true
+      Invoke-LocalChoco @('upgrade',$id,"--version=$previous",'--allow-downgrade','-y',"--source=$stage",'--no-progress')
       Assert-Pair $previous
       if ($reason -ne 'fixture health' -or $current -ne '1.2.0') {throw}
       Write-Host 'AUTOMATIC RECOVERY PASS'
@@ -108,6 +132,14 @@ Move-Item $feed "$feed-away"
 Invoke-IdleUpgrade
 Assert-Pair '1.0.0'
 Move-Item "$feed-away" $feed
+$archive=Join-Path $feed "$id.1.1.0.nupkg"
+Move-Item $archive "$archive-away"
+Invoke-IdleUpgrade
+Assert-Pair '1.0.0'
+Set-Content $archive 'synthetic wrong content'
+Invoke-IdleUpgrade
+Assert-Pair '1.0.0'
+Move-Item "$archive-away" $archive -Force
 Invoke-IdleUpgrade
 Assert-Pair '1.1.0'
 Invoke-IdleUpgrade
@@ -121,5 +153,11 @@ Assert-Pair '1.1.0'
 New-TestPair '1.2.0'
 Invoke-IdleUpgrade
 Assert-Pair '1.1.0'
+if ($rejected.Count -ne 1) {throw 'failed health check was not recorded'}
+Invoke-IdleUpgrade
+Assert-Pair '1.1.0'
+New-TestPair '1.3.0'
+Invoke-IdleUpgrade
+Assert-Pair '1.3.0'
 Remove-TestPair
 Write-Host 'PAIRED LIFECYCLE PASS'
