@@ -1,0 +1,24 @@
+name: Synthetic local package pair
+on:
+  push:
+    branches: ['rdte/paired-client-55*']
+    paths: ['tests/Test-PairedLifecycle.ps1', '.github/workflows/paired-fixture.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  local-pair:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - shell: powershell
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: .\tests\Test-PairedLifecycle.ps1

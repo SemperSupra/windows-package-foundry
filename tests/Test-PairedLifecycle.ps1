@@ -1,0 +1,100 @@
+#requires -Version 5.1
+# Disposable hosted CI only. Builds a local, synthetic two-program package.
+$ErrorActionPreference='Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {throw 'Hosted CI only'}
+$id='foundry-pair-fixture-'+[guid]::NewGuid().ToString('N').Substring(0,10)
+$root=Join-Path $env:RUNNER_TEMP $id
+$feed=Join-Path $root feed
+$lib=Join-Path $env:ChocolateyInstall "lib\$id\tools"
+$marker=Join-Path $root 'preferences.txt'
+$gate=Join-Path $root 'busy'
+New-Item $feed -ItemType Directory -Force | Out-Null
+Set-Content $marker 'keep'
+$compiler=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$expected=@{}
+function Invoke-LocalChoco([string[]]$Arguments) {
+  & choco @Arguments
+  if ($LASTEXITCODE -ne 0) {throw "choco failed $LASTEXITCODE"}
+}
+function New-TestPair([string]$Version) {
+  $dir=Join-Path $root $Version
+  $bin=Join-Path $dir tools
+  New-Item $bin -ItemType Directory -Force | Out-Null
+  foreach ($role in 'first','second') {
+    $cs=Join-Path $dir "$role.cs"
+    $exe=Join-Path $bin "$role.exe"
+    Set-Content $cs @"
+using System;
+using System.IO;
+using System.Threading;
+class Fixture {
+  static void Main(string[] a) {
+    Console.WriteLine("$role-$Version");
+    if (a.Length == 1) using (var file = File.Open(a[0], FileMode.Create, FileAccess.Write, FileShare.None)) {
+      Thread.Sleep(6000);
+    }
+  }
+}
+"@
+    & $compiler /nologo /target:exe "/out:$exe" $cs
+    if ($LASTEXITCODE -ne 0) {throw 'compile'}
+    $expected["$role-$Version"]=(Get-FileHash $exe).Hash
+    New-Item "$exe.ignore" -ItemType File | Out-Null
+  }
+  $spec=Join-Path $dir "$id.nuspec"
+  Set-Content $spec @"
+<package><metadata><id>$id</id><version>$Version</version><authors>Fixture</authors>
+<description>Temporary local pair for hosted lifecycle validation only.</description></metadata>
+<files><file src="tools\**" target="tools" /></files></package>
+"@
+  Push-Location $dir
+  try { Invoke-LocalChoco @('pack',$spec,"--output-directory=$feed",'--no-progress') } finally { Pop-Location }
+}
+function Assert-Pair([string]$Version) {
+  foreach ($role in 'first','second') {
+    $file=Join-Path $lib "$role.exe"
+    if ((Get-FileHash $file).Hash -ne $expected["$role-$Version"]) {throw 'digest mismatch'}
+    if ((& $file) -ne "$role-$Version") {throw 'independent executable readback failed'}
+  }
+  if ((Get-Content $marker) -ne 'keep'){throw 'preferences changed'}
+  Write-Host "PAIR PASS $Version"
+}
+function Invoke-IdleUpgrade {
+  if (!(Test-Path $feed)) {Write-Host 'OFFLINE RETRY';return}
+  try {$lock=[IO.File]::Open($gate,'OpenOrCreate','ReadWrite','None')}
+  catch [IO.IOException] {Write-Host 'DEFERRED';return}
+  try {Invoke-LocalChoco @('upgrade',$id,'-y',"--source=$feed",'--no-progress')} finally {$lock.Dispose()}
+}
+function Remove-TestPair {
+  Invoke-LocalChoco @('uninstall',$id,'-y','--no-progress')
+  if (Test-Path $lib){throw 'pair retained'}
+}
+New-TestPair '1.0.0'
+Invoke-LocalChoco @('install',$id,'-y',"--source=$feed",'--no-progress')
+Assert-Pair '1.0.0'
+New-TestPair '1.1.0'
+foreach ($role in 'first','second') {
+  if (Test-Path $gate){Remove-Item $gate}
+  $busy=Start-Process -FilePath (Join-Path $lib "$role.exe") -ArgumentList ('"'+$gate+'"') -PassThru
+  for($i=0;$i -lt 100 -and !(Test-Path $gate);$i++){Start-Sleep -Milliseconds 30}
+  if (!(Test-Path $gate) -or $busy.HasExited){throw 'fixture not active'}
+  Invoke-IdleUpgrade
+  Assert-Pair '1.0.0'
+  if ($busy.HasExited -or !$busy.WaitForExit(12000) -or $busy.ExitCode -ne 0){throw 'active process interrupted'}
+}
+Move-Item $feed "$feed-away"
+Invoke-IdleUpgrade
+Assert-Pair '1.0.0'
+Move-Item "$feed-away" $feed
+Invoke-IdleUpgrade
+Assert-Pair '1.1.0'
+Invoke-IdleUpgrade
+Assert-Pair '1.1.0'
+# Explicit recovery to the previously checked release.
+Invoke-LocalChoco @('upgrade',$id,'--version=1.0.0','--allow-downgrade','-y',"--source=$feed",'--no-progress')
+Assert-Pair '1.0.0'
+Remove-TestPair
+Invoke-LocalChoco @('install',$id,'-y',"--source=$feed",'--no-progress')
+Assert-Pair '1.1.0'
+Remove-TestPair
+Write-Host 'PAIRED LIFECYCLE PASS'
