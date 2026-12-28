@@ -30,6 +30,10 @@ using System.Threading;
 class Fixture {
   static void Main(string[] a) {
     Console.WriteLine("$role-$Version");
+    if (a.Length == 1 && a[0] == "--health") {
+      if ("$role-$Version" == "second-1.2.0") Environment.Exit(7);
+      return;
+    }
     if (a.Length == 1) using (var file = File.Open(a[0], FileMode.Create, FileAccess.Write, FileShare.None)) {
       Thread.Sleep(6000);
     }
@@ -63,7 +67,25 @@ function Invoke-IdleUpgrade {
   if (!(Test-Path $feed)) {Write-Host 'OFFLINE RETRY';return}
   try {$lock=[IO.File]::Open($gate,'OpenOrCreate','ReadWrite','None')}
   catch [IO.IOException] {Write-Host 'DEFERRED';return}
-  try {Invoke-LocalChoco @('upgrade',$id,'-y',"--source=$feed",'--no-progress')} finally {$lock.Dispose()}
+  try {
+    $previous=(& (Join-Path $lib 'first.exe')) -replace '^first-',''
+    Assert-Pair $previous
+    Invoke-LocalChoco @('upgrade',$id,'-y',"--source=$feed",'--no-progress')
+    $current=(& (Join-Path $lib 'first.exe')) -replace '^first-',''
+    try {
+      Assert-Pair $current
+      foreach ($member in 'first','second') {
+        & (Join-Path $lib "$member.exe") --health
+        if ($LASTEXITCODE -ne 0) {throw 'fixture health'}
+      }
+    } catch {
+      $reason=$_.Exception.Message
+      Invoke-LocalChoco @('upgrade',$id,"--version=$previous",'--allow-downgrade','-y',"--source=$feed",'--no-progress')
+      Assert-Pair $previous
+      if ($reason -ne 'fixture health' -or $current -ne '1.2.0') {throw}
+      Write-Host 'AUTOMATIC RECOVERY PASS'
+    }
+  } finally {$lock.Dispose()}
 }
 function Remove-TestPair {
   Invoke-LocalChoco @('uninstall',$id,'-y','--no-progress')
@@ -95,6 +117,9 @@ Invoke-LocalChoco @('upgrade',$id,'--version=1.0.0','--allow-downgrade','-y',"--
 Assert-Pair '1.0.0'
 Remove-TestPair
 Invoke-LocalChoco @('install',$id,'-y',"--source=$feed",'--no-progress')
+Assert-Pair '1.1.0'
+New-TestPair '1.2.0'
+Invoke-IdleUpgrade
 Assert-Pair '1.1.0'
 Remove-TestPair
 Write-Host 'PAIRED LIFECYCLE PASS'
