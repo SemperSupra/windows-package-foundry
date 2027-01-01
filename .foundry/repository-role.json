@@ -4,7 +4,6 @@
   "visibility": "public",
   "role": "public-execution-and-distribution",
   "authoritativeForPackagePolicy": false,
-  "authoritativePrivateRepository": "SemperSupra/windows-package-foundry-private",
   "zones": {
     "genericExecution": {
       "authorship": "hand-authored-reviewed-public",

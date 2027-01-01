@@ -5,7 +5,6 @@ Status: **RDTE / non-authoritative / not promoted**
 Governing issues:
 
 - public execution: `SemperSupra/windows-package-foundry#17`
-- private authority/findings: `SemperSupra/windows-package-foundry-private#44`
 
 ## Purpose
 
