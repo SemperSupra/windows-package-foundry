@@ -140,8 +140,8 @@ foreach ($requiredToken in @(
     }
 }
 
+if ($actionText -match '[a-z0-9_.-]+-private\b') { throw 'Private repository marker in action.' }
 $forbidden = @(
-    'windows-package-foundry-private',
     'WINGET_GITHUB_TOKEN',
     'CHOCO_API_KEY',
     'SCOOP_GITHUB_TOKEN',
@@ -232,11 +232,16 @@ try {
     if ($detail.package.release.version -ne $entry.version -or $detail.package.state.promotion -ne $entry.state.promotion) {
         throw 'Catalog/detail candidate binding drifted.'
     }
-    foreach ($case in @('traversal', 'terminal-lf', 'trailing-dot', 'reserved-device', 'different-release', 'different-artifact')) {
+    foreach ($case in @('traversal', 'terminal-lf', 'trailing-dot', 'reserved-device', 'different-release', 'different-artifact', 'extra', 'nested', 'url', 'list', 'scalar')) {
         $badPath = Join-Path $tempRoot "unsafe-$case.json"
         $bad = Get-Content -LiteralPath $fixture -Raw | ConvertFrom-Json
         $expectedError = 'Unsafe package identity'
         switch ($case) {
+            'extra' { $bad | Add-Member NoteProperty extra 'canary'; $expectedError = 'Unexpected public model field' }
+            'nested' { $bad.package.clients.winget.nestedInstallerFiles[0] | Add-Member NoteProperty extra 'canary'; $expectedError = 'Unexpected public model field' }
+            'url' { $bad.package.identity.homepage += '?test=1'; $expectedError = 'Unexpected public origin' }
+            'list' { $bad.package.clients.scoop.bin = @(@{extra='canary'}); $expectedError = 'Unexpected public model list' }
+            'scalar' { $bad.package.identity.name = @{extra='canary'}; $expectedError = 'Unexpected public model scalar' }
             'traversal' { $bad.package.slug = '../escape' }
             'terminal-lf' { $bad.package.slug = "fixture`n" }
             'trailing-dot' { $bad.package.clients.chocolatey.id = 'fixture.' }

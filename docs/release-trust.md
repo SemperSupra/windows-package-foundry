@@ -35,7 +35,7 @@ permissions:
 
 If the product workflow also creates or updates a GitHub Release, it may separately require `contents: write`.
 
-The public workflow must **not** receive a token, deploy key, PAT, GitHub App credential, or other credential capable of reading `windows-package-foundry-private`, a private product-development repository, private artifacts, or private validator evidence.
+The public workflow must **not** receive a token, deploy key, PAT, GitHub App credential, or other credential capable of reading private package policy, a private product-development repository, private artifacts, or private validator evidence.
 
 ## Use from a product repository
 

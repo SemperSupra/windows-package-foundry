@@ -50,6 +50,56 @@ function Escape-Html {
 $resolvedInput = (Resolve-Path -LiteralPath $InputPath).Path
 $model = Get-Content -LiteralPath $resolvedInput -Raw | ConvertFrom-Json
 
+# The detail endpoint serializes the whole model. Close every object, including
+# objects inside arrays, before creating any output. Optional keys end in ?.
+function Assert-PublicShape($Value, [hashtable]$Shape) {
+    if ($Value -isnot [pscustomobject]) { throw 'Unexpected public model object.' }
+    $names = @($Value.PSObject.Properties.Name)
+    foreach ($name in $names) {
+        $key = if ($Shape.Keys -ccontains $name) { $name } else { ($name + "?") }
+        if ($Shape.Keys -cnotcontains $key -or $name.EndsWith('?')) { throw 'Unexpected public model field.' }
+        $item = $Value.$name
+        $kind = $Shape[$key]
+        if ($kind -is [hashtable]) {
+            Assert-PublicShape $item $kind
+        } elseif ($kind -is [array]) {
+            if ($item -isnot [array]) { throw 'Unexpected public model list.' }
+            foreach ($entry in $item) {
+                if ($kind[0] -is [hashtable]) { Assert-PublicShape $entry $kind[0] }
+                elseif ($entry -isnot [string]) { throw 'Unexpected public model list member.' }
+            }
+        } elseif ($kind -eq 'version') {
+            if ($item -isnot [long] -and $item -isnot [int]) { throw 'Unexpected public model version.' }
+        } elseif ($item -isnot [string]) { throw 'Unexpected public model scalar.' }
+    }
+    foreach ($key in $Shape.Keys) {
+        if (!$key.EndsWith('?') -and $names -cnotcontains $key) { throw 'Missing public model field.' }
+    }
+}
+Assert-PublicShape $model @{
+    schemaVersion='version'
+    package=@{
+        slug=''
+        identity=@{id=''; name=''; publisher=''; description=''; homepage=''; license=''; licenseUrl=''}
+        release=@{version=''; tag=''; repository=''; sourceSha=''; sourceUrl=''; releaseUrl=''}
+        state=@{provenance=''; lifecycle=''; promotion=''}
+        'evidence?'=@{
+            publicReleaseRunId=''; foundryActionRef=''; checksumManifestSha256=''
+            provenanceAttestationUrl=''; sbomAttestationUrl=''
+            clientLifecycle=@{repository=''; workflowRunId=''; workflowRunUrl=''; evidenceArtifactDigestSha256=''}
+        }
+        artifacts=@{
+            installer=@{name=''; url=''; sha256=''; architecture=''; installerType=''; scope=''; silentArgs=''}
+            portable=@{name=''; url=''; sha256=''}
+        }
+        clients=@{
+            scoop=@{id=''; bin=@('')}
+            winget=@{id=''; manifestVersion=''; artifact=''; nestedInstallerFiles=@(@{relativeFilePath=''; portableCommandAlias=''})}
+            chocolatey=@{id=''; packageSourceUrl=''; 'iconUrl?'=''; tags=''}
+        }
+    }
+}
+
 if ($model.schemaVersion -ne 1) {
     throw 'Unsupported public package schemaVersion; expected 1.'
 }
@@ -141,6 +191,42 @@ foreach ($artifact in @($model.package.artifacts.installer, $model.package.artif
         throw 'Artifact URL does not match the declared release identity.'
     }
 }
+
+$pkg = $model.package
+$sha = $pkg.release.sourceSha
+$base = "https://github.com/$releaseRepo"
+$choco = $pkg.clients.chocolatey
+$sourcePattern = '\Ahttps://github\.com/([a-zA-Z0-9][a-zA-Z0-9_.-]*/[a-zA-Z0-9][a-zA-Z0-9_.-]*)/tree/main/chocolatey/packages/' + [regex]::Escape($chocoId) + '\z'
+if ($choco.packageSourceUrl -cnotmatch $sourcePattern) { throw 'Unexpected public package source.' }
+$foundry = $Matches[1]
+if ($releaseRepo -match '-private(/|$)' -or $foundry -match '-private(/|$)' -or
+    $pkg.identity.homepage -cne $base -or $pkg.release.sourceUrl -cne "$base/tree/$sha" -or
+    $pkg.identity.licenseUrl -cnotmatch ('\A' + [regex]::Escape("$base/blob/$sha/") + '[A-Za-z0-9][A-Za-z0-9_.-]*\z') -or
+    ($choco.PSObject.Properties['iconUrl'] -and $choco.iconUrl -cnotmatch ('\A' + [regex]::Escape("https://raw.githubusercontent.com/$releaseRepo/$sha/") + '[A-Za-z0-9_-]+\.png\z'))) {
+    throw 'Unexpected public origin.'
+}
+if ($pkg.PSObject.Properties['evidence']) {
+    $proof = $pkg.evidence
+    $client = $proof.clientLifecycle
+    $attestation = '\A' + [regex]::Escape("$base/attestations/") + '[0-9]+\z'
+    if ($client.repository -cne $foundry -or $client.workflowRunId -notmatch '\A[0-9]+\z' -or
+        $client.workflowRunUrl -cne "https://github.com/$foundry/actions/runs/$($client.workflowRunId)" -or
+        $proof.publicReleaseRunId -notmatch '\A[0-9]+\z' -or $proof.foundryActionRef -notmatch '\A[a-f0-9]{40}\z' -or
+        $proof.checksumManifestSha256 -notmatch '\A[a-f0-9]{64}\z' -or $client.evidenceArtifactDigestSha256 -notmatch '\A[a-f0-9]{64}\z' -or
+        $proof.provenanceAttestationUrl -cnotmatch $attestation -or $proof.sbomAttestationUrl -cnotmatch $attestation) {
+        throw 'Unexpected public evidence.'
+    }
+}
+foreach ($field in @($pkg.identity.name, $pkg.identity.publisher, $pkg.identity.description, $pkg.identity.license,
+                     $pkg.identity.id, $choco.tags, $pkg.artifacts.installer.silentArgs)) {
+    if ($field -match '[\x00-\x1f]|://|[a-z0-9_.-]+-private\b|[A-Za-z]:[\\/]|@') {
+        throw 'Unexpected public display metadata.'
+    }
+}
+if ($pkg.artifacts.installer.silentArgs -notmatch '\A[-a-zA-Z0-9/ =._]+\z') {
+    throw 'Unexpected installer arguments.'
+}
+if (Test-Path -LiteralPath $OutputRoot) { throw 'Public output requires a fresh destination.' }
 
 # One derived interface description drives both the first-level catalog and
 # the human instructions. Paths are explicit bring-up modes, not remote services.
@@ -265,7 +351,7 @@ $wingetLines.Add("ManifestVersion: $manifestVersion")
 $winget = $wingetLines -join "`n"
 Set-Content -LiteralPath (Join-Path $OutputRoot "distribution/winget/$wingetId/$version/$wingetId.yaml") -Value ($winget + "`n") -Encoding utf8NoBOM
 
-$iconUrl = if ($model.package.clients.chocolatey.iconUrl) { [string]$model.package.clients.chocolatey.iconUrl } else { '' }
+$iconUrl = if ($choco.PSObject.Properties['iconUrl']) { [string]$model.package.clients.chocolatey.iconUrl } else { '' }
 $nuspecLines = @(
     '<?xml version="1.0" encoding="utf-8"?>',
     '<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">',
