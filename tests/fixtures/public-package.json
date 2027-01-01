@@ -6,7 +6,7 @@
       "id": "Example.FixtureApp",
       "name": "Fixture App",
       "publisher": "Example Publisher",
-      "description": "Deterministic public projection self-test fixture.",
+      "description": "SYNTHETIC TEST ONLY: deterministic public projection fixture. Do not install or publish.",
       "homepage": "https://github.com/example/project",
       "license": "MIT",
       "licenseUrl": "https://github.com/example/project/blob/0123456789abcdef0123456789abcdef01234567/LICENSE"
