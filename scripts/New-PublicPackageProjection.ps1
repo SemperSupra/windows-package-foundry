@@ -115,20 +115,31 @@ if ($wingetArtifact -notin @('installer', 'portable')) {
 }
 
 # Identifiers are used in paths, native commands and rendered HTML. Reject
-# traversal, controls and command separators rather than attempting to sanitize.
-if ($slug -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]*$' -or
-    $scoopId -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*$' -or
-    $chocoId -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*$' -or
-    $wingetId -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*$' -or
-    $version -notmatch '^[A-Za-z0-9][A-Za-z0-9_.+-]*$') {
-    throw 'Unsafe package identity or version.'
+# traversal, controls, reserved Windows device names and trailing dots before output.
+function Assert-SafeSegment([string] $Value, [string] $Pattern, [string] $Field) {
+    if ($Value -notmatch $Pattern -or $Value.EndsWith('.') -or
+        $Value -match '\A(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|\z)') {
+        throw "Unsafe package identity or version: $Field."
+    }
 }
+Assert-SafeSegment $slug '\A[A-Za-z0-9][A-Za-z0-9_-]*\z' 'slug'
+Assert-SafeSegment $scoopId '\A[A-Za-z0-9][A-Za-z0-9_.-]*\z' 'Scoop id'
+Assert-SafeSegment $chocoId '\A[A-Za-z0-9][A-Za-z0-9_.-]*\z' 'Chocolatey id'
+Assert-SafeSegment $wingetId '\A[A-Za-z0-9][A-Za-z0-9_.-]*\z' 'WinGet id'
+Assert-SafeSegment $version '\A[A-Za-z0-9][A-Za-z0-9_.+-]*\z' 'version'
 $releaseRepo = [string]$model.package.release.repository
 $releaseTag = [string]$model.package.release.tag
-if ($releaseRepo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or
-    $releaseTag -notmatch '^[A-Za-z0-9][A-Za-z0-9_.+-]*$' -or
+if ($releaseRepo -notmatch '\A[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\z' -or
+    $releaseTag -notmatch '\A[A-Za-z0-9][A-Za-z0-9_.+-]*\z' -or
     [string]$model.package.release.releaseUrl -cne "https://github.com/$releaseRepo/releases/tag/$releaseTag") {
     throw 'Release URL does not match the declared release identity.'
+}
+foreach ($artifact in @($model.package.artifacts.installer, $model.package.artifacts.portable)) {
+    $artifactName = [string]$artifact.name
+    Assert-SafeSegment $artifactName '\A[A-Za-z0-9][A-Za-z0-9_.+-]*\z' 'artifact name'
+    if ([string]$artifact.url -cne "https://github.com/$releaseRepo/releases/download/$releaseTag/$artifactName") {
+        throw 'Artifact URL does not match the declared release identity.'
+    }
 }
 
 # One derived interface description drives both the first-level catalog and
