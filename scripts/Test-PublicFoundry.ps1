@@ -205,6 +205,43 @@ try {
         throw 'Portable WinGet projection unexpectedly uses the NSIS installer hash.'
     }
 
+    # Progressive disclosure from the same generated facts, independent of
+    # native installer execution. The fixture is synthetic; this is not promotion.
+    $catalog = Get-Content -LiteralPath (Join-Path $tempRoot 'catalog/v1/catalog.json') -Raw | ConvertFrom-Json
+    $entry = @($catalog.packages)[0]
+    if ($catalog.interfaceSchemaVersion -ne 1 -or $entry.detail -ne 'packages/fixture-app.json' -or @($entry.interfaces).Count -ne 3) {
+        throw 'Machine-readable discovery contract missing or malformed.'
+    }
+    $expectedModes = @{ scoop = 'git-bucket'; winget = 'local-manifest'; chocolatey = 'local-folder' }
+    $html = Get-Content -LiteralPath (Join-Path $tempRoot 'site/packages/fixture-app/index.html') -Raw
+    foreach ($client in @($entry.interfaces)) {
+        if ($client.mode -ne $expectedModes[$client.client] -or -not $client.prerequisite -or -not $client.limitation -or -not $client.installCommand) {
+            throw 'Client interface lacks mode, prerequisite, limitation or command.'
+        }
+        foreach ($value in @($client.prerequisite, $client.limitation, $client.installCommand)) {
+            if (-not $html.Contains([System.Net.WebUtility]::HtmlEncode([string]$value), [StringComparison]::Ordinal)) {
+                throw 'Human and machine interface semantics drifted.'
+            }
+        }
+    }
+    foreach ($markup in @('lang="en"', 'href="#main"', '<main id="main">', '<h1>', '<h2 id="install-heading">', '<details><summary>', 'catalog/v1/catalog.json', 'Approved distribution metadata', 'not a WinGet REST source', 'no remote HTTP feed is implied')) {
+        if (-not $html.Contains($markup, [StringComparison]::Ordinal)) { throw "Human progressive disclosure lost required marker: $markup" }
+    }
+    if ($html -match '(?i)<script[ >]') { throw 'Critical client instructions must not require JavaScript.' }
+    $detail = Get-Content -LiteralPath (Join-Path $tempRoot 'catalog/v1/packages/fixture-app.json') -Raw | ConvertFrom-Json
+    if ($detail.package.release.version -ne $entry.version -or $detail.package.state.promotion -ne $entry.state.promotion) {
+        throw 'Catalog/detail candidate binding drifted.'
+    }
+    $badPath = Join-Path $tempRoot 'unsafe.json'
+    $bad = Get-Content -LiteralPath $fixture -Raw | ConvertFrom-Json
+    $bad.package.slug = '../escape'
+    $bad | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $badPath -Encoding utf8NoBOM
+    $rejectedUnsafe = $false
+    try { & $generator -InputPath $badPath -OutputRoot (Join-Path $tempRoot 'unsafe-output') } catch {
+        if ($_.Exception.Message -match 'Unsafe package identity') { $rejectedUnsafe = $true } else { throw }
+    }
+    if (-not $rejectedUnsafe -or (Test-Path -LiteralPath (Join-Path $tempRoot 'unsafe-output'))) { throw 'Unsafe identity did not fail before emission.' }
+
     $pendingPath = Join-Path $tempRoot 'pending.json'
     $pending = Get-Content -LiteralPath $fixture -Raw | ConvertFrom-Json
     $pending.package.state.promotion = 'pending-client-lifecycle-proof'
