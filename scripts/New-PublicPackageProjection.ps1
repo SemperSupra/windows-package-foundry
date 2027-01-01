@@ -226,6 +226,40 @@ foreach ($field in @($pkg.identity.name, $pkg.identity.publisher, $pkg.identity.
 if ($pkg.artifacts.installer.silentArgs -notmatch '\A[-a-zA-Z0-9/ =._]+\z') {
     throw 'Unexpected installer arguments.'
 }
+
+# The detail JSON includes all clients, even fields unused by a specific
+# installer mode. Check those before creating the first output directory.
+function Assert-ArchivePath([string] $Path) {
+    # Treat both Windows and ZIP separators consistently on every build host.
+    foreach ($segment in ($Path -split '[\\/]')) {
+        Assert-SafeSegment $segment '\A[\p{L}\p{Nd}_][\p{L}\p{M}\p{Nd}_.+ -]*(?<! )\z' 'archive path'
+    }
+}
+
+$bin = @($pkg.clients.scoop.bin)
+if ($bin.Count -eq 0) { throw 'Scoop projection requires at least one bin entry.' }
+foreach ($binary in $bin) { Assert-ArchivePath $binary }
+
+$manifestVersion = $pkg.clients.winget.manifestVersion
+if ($manifestVersion -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+\z') { throw 'Invalid WinGet manifest version.' }
+$nested = @($pkg.clients.winget.nestedInstallerFiles)
+if ($wingetArtifact -eq 'portable' -and $nested.Count -eq 0) {
+    throw 'Portable WinGet projection requires clients.winget.nestedInstallerFiles.'
+}
+$aliases = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($entry in $nested) {
+    Assert-ArchivePath $entry.relativeFilePath
+    if ($wingetArtifact -eq 'portable' -and $entry.relativeFilePath -match '\.cmd\z') {
+        throw 'WinGet portable entries cannot use a CMD launcher.'
+    }
+    Assert-SafeSegment $entry.portableCommandAlias '\A[A-Za-z0-9_][A-Za-z0-9_.+-]*\z' 'WinGet alias'
+    if (!$aliases.Add($entry.portableCommandAlias)) { throw 'Duplicate WinGet alias.' }
+}
+foreach ($key in 'architecture', 'installerType', 'scope') {
+    if ($pkg.artifacts.installer.$key -notmatch '\A[A-Za-z0-9][A-Za-z0-9_-]*\z') {
+        throw 'Invalid installer metadata token.'
+    }
+}
 if (Test-Path -LiteralPath $OutputRoot) { throw 'Public output requires a fresh destination.' }
 
 # One derived interface description drives both the first-level catalog and
@@ -286,10 +320,6 @@ $catalog = [ordered]@{
 }
 Set-Content -LiteralPath (Join-Path $OutputRoot 'catalog/v1/catalog.json') -Value ($catalog | ConvertTo-Json -Depth 10) -Encoding utf8NoBOM
 
-$bin = @($model.package.clients.scoop.bin)
-if ($bin.Count -eq 0) {
-    throw 'Scoop projection requires at least one bin entry.'
-}
 $scoop = [ordered]@{
     version = $version
     description = [string]$model.package.identity.description
@@ -305,7 +335,6 @@ $scoop = [ordered]@{
 }
 Set-Content -LiteralPath (Join-Path $OutputRoot "bucket/$scoopId.json") -Value ($scoop | ConvertTo-Json -Depth 10) -Encoding utf8NoBOM
 
-$manifestVersion = if ($model.package.clients.winget.manifestVersion) { [string]$model.package.clients.winget.manifestVersion } else { '1.10.0' }
 $wingetLines = [System.Collections.Generic.List[string]]::new()
 $wingetLines.Add("# yaml-language-server: `$schema=https://aka.ms/winget-manifest.singleton.$manifestVersion.schema.json")
 $wingetLines.Add('')
@@ -318,16 +347,10 @@ $wingetLines.Add("License: $(Quote-Yaml ([string]$model.package.identity.license
 $wingetLines.Add("ShortDescription: $(Quote-Yaml ([string]$model.package.identity.description))")
 
 if ($wingetArtifact -eq 'portable') {
-    $nested = @($model.package.clients.winget.nestedInstallerFiles)
-    if ($nested.Count -eq 0) {
-        throw 'Portable WinGet projection requires clients.winget.nestedInstallerFiles.'
-    }
     $wingetLines.Add("InstallerType: 'zip'")
     $wingetLines.Add("NestedInstallerType: 'portable'")
     $wingetLines.Add('NestedInstallerFiles:')
     foreach ($entry in $nested) {
-        Require-Value -Value $entry.relativeFilePath -Name 'package.clients.winget.nestedInstallerFiles.relativeFilePath'
-        Require-Value -Value $entry.portableCommandAlias -Name 'package.clients.winget.nestedInstallerFiles.portableCommandAlias'
         $wingetLines.Add("- RelativeFilePath: $(Quote-Yaml ([string]$entry.relativeFilePath))")
         $wingetLines.Add("  PortableCommandAlias: $(Quote-Yaml ([string]$entry.portableCommandAlias))")
     }

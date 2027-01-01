@@ -264,6 +264,58 @@ try {
         if (-not $rejectedUnsafe -or (Test-Path -LiteralPath $output)) { throw "Unsafe input $case did not fail before emission." }
     }
 
+    # Each client error must be rejected before the catalog or site exists.
+    $clientCases = @(
+        @{ name='empty-bin'; edit={ $clients.scoop.bin = @() }; error='Scoop projection requires' }
+        @{ name='empty-nested'; edit={ $clients.winget.nestedInstallerFiles = @() }; error='Portable WinGet projection requires' }
+        @{ name='blank-bin'; edit={ $clients.scoop.bin = @('') }; error='archive path' }
+        @{ name='rooted'; edit={ $clients.scoop.bin += 'C:\fixture.exe' }; error='archive path' }
+        @{ name='parent'; edit={ $clients.scoop.bin[0] = 'App/..\fixture.exe' }; error='archive path' }
+        @{ name='device'; edit={ $clients.scoop.bin[0] = 'App/NUL.exe' }; error='archive path' }
+        @{ name='empty-segment'; edit={ $files[1].relativeFilePath = 'App//fixture.exe' }; error='archive path' }
+        @{ name='padded'; edit={ $files[1].relativeFilePath = 'App /fixture.exe' }; error='archive path' }
+        @{ name='network'; edit={ $files[0].relativeFilePath = '\\example.invalid\fixture.exe' }; error='archive path' }
+        @{ name='blank-path'; edit={ $files[0].relativeFilePath = '' }; error='archive path' }
+        @{ name='cmd'; edit={ $files[0].relativeFilePath = 'run.CMD' }; error='CMD launcher' }
+        @{ name='alias'; edit={ $files[0].portableCommandAlias = 'bad/name' }; error='WinGet alias' }
+        @{ name='device-alias'; edit={ $files[0].portableCommandAlias = 'COM1' }; error='WinGet alias' }
+        @{ name='repeat-alias'; edit={ $files[1].portableCommandAlias = 'FIXTURE' }; error='Duplicate WinGet alias' }
+        @{ name='manifest-version'; edit={ $clients.winget.manifestVersion = '1.x.0' }; error='manifest version' }
+        @{ name='installer-token'; edit={ $bad.package.artifacts.installer.scope = 'invalid value' }; error='metadata token' }
+        @{ name='unused-path'; edit={ $clients.winget.artifact = 'installer'; $files[0].relativeFilePath = '../fixture.exe' }; error='archive path' }
+    )
+    foreach ($test in $clientCases) {
+        $bad = Get-Content -LiteralPath $fixture -Raw | ConvertFrom-Json
+        $clients = $bad.package.clients
+        $files = $clients.winget.nestedInstallerFiles
+        & $test.edit
+        $badPath = Join-Path $tempRoot "unsafe-$($test.name).json"
+        $output = Join-Path $tempRoot "unsafe-output-$($test.name)"
+        $bad | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $badPath -Encoding utf8NoBOM
+        $rejected = $false
+        try { & $generator -InputPath $badPath -OutputRoot $output } catch {
+            if ($_.Exception.Message -notmatch $test.error) { throw }
+            $rejected = $true
+        }
+        if (!$rejected -or (Test-Path -LiteralPath $output)) {
+            throw "Client input $($test.name) did not fail before emission."
+        }
+    }
+
+    # An installer-mode manifest needs no nested portable entries.
+    $direct = Get-Content -LiteralPath $fixture -Raw | ConvertFrom-Json
+    $direct.package.clients.winget.artifact = 'installer'
+    $direct.package.clients.winget.nestedInstallerFiles = @()
+    $direct.package.clients.scoop.bin = @('Fixture App/Prüfung/ตัวอย่าง.exe')
+    $directPath = Join-Path $tempRoot 'direct.json'
+    $directRoot = Join-Path $tempRoot 'direct'
+    $direct | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $directPath -Encoding utf8NoBOM
+    & $generator -InputPath $directPath -OutputRoot $directRoot
+    $directYaml = Get-Content -LiteralPath (Join-Path $directRoot 'distribution/winget/Example.FixtureApp/1.2.3/Example.FixtureApp.yaml') -Raw
+    if (!$directYaml.Contains(('a' * 64)) -or $directYaml.Contains('NestedInstallerFiles:')) {
+        throw 'Installer-mode manifest lost its direct installer binding.'
+    }
+
     $pendingPath = Join-Path $tempRoot 'pending.json'
     $pending = Get-Content -LiteralPath $fixture -Raw | ConvertFrom-Json
     $pending.package.state.promotion = 'pending-client-lifecycle-proof'
