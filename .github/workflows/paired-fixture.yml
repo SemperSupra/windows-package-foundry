@@ -2,9 +2,9 @@ name: Synthetic local package pair
 on:
   push:
     branches: ['main']
-    paths: ['tests/Test-PairedLifecycle.ps1', '.github/workflows/paired-fixture.yml']
+    paths: ['tests/Test-PairedLifecycle.ps1', 'tests/Test-PairedFixtureEvidence.py', '.github/workflows/paired-fixture.yml']
   pull_request:
-    paths: ['tests/Test-PairedLifecycle.ps1', '.github/workflows/paired-fixture.yml']
+    paths: ['tests/Test-PairedLifecycle.ps1', 'tests/Test-PairedFixtureEvidence.py', '.github/workflows/paired-fixture.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -23,4 +23,25 @@ jobs:
       - shell: powershell
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          FIXTURE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PAIR_FIXTURE_RUNNER: ${{ matrix.os }}
         run: .\tests\Test-PairedLifecycle.ps1
+      - name: Independently verify synthetic package bytes and receipt
+        shell: powershell
+        env:
+          FIXTURE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PAIR_FIXTURE_RUNNER: ${{ matrix.os }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $digest = (Get-FileHash -LiteralPath ./tests/Test-PairedLifecycle.ps1 -Algorithm SHA256).Hash.ToLowerInvariant()
+          python -I -B ./tests/Test-PairedFixtureEvidence.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Receipt verifier self-test failed' }
+          python -I -B ./tests/Test-PairedFixtureEvidence.py (Join-Path $env:RUNNER_TEMP 'foundry-paired-fixture-test-only') --head $env:FIXTURE_HEAD_SHA --checkout (git rev-parse HEAD) --run-id $env:GITHUB_RUN_ID --runner $env:PAIR_FIXTURE_RUNNER --script-sha256 $digest
+          if ($LASTEXITCODE -ne 0) { throw 'Synthetic receipt verification failed' }
+      - name: Retain verified synthetic fixture only
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: paired-fixture-test-only-${{ matrix.os }}
+          path: ${{ runner.temp }}/foundry-paired-fixture-test-only
+          if-no-files-found: error
+          retention-days: 7
