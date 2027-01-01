@@ -124,7 +124,8 @@ jobs:
             -PackageName 'WinInspect' `
             -License 'PolyForm-Noncommercial-1.0.0' `
             -Description 'Window inspection and automation tool for Windows and Wine.' `
-            -EvidencePath (Join-Path $env:GITHUB_WORKSPACE "wininspect-${env:TEST_TAG}-client-lifecycle.json")
+            -EvidencePath (Join-Path $env:GITHUB_WORKSPACE "wininspect-${env:TEST_TAG}-client-lifecycle.json") `
+            -ManifestEvidencePath (Join-Path $env:GITHUB_WORKSPACE "candidate-wininspect-${env:TEST_TAG}-manifest.yaml")
 
       - name: Verify portable receipt identity
         shell: pwsh
@@ -151,6 +152,93 @@ jobs:
             Write-Host "Rejected receipt mismatch: $field"
           }
           Write-Host "Receipt matches public candidate $($candidate.releaseTag)."
+
+      - name: Verify native candidate manifest bytes and singleton semantics
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Assert-Manifest($path, $receipt, $candidate) {
+            $sha = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            $size = (Get-Item -LiteralPath $path).Length
+            if ($receipt.manifestSha256 -cne $sha -or $receipt.manifestByteCount -ne $size -or
+                $receipt.checks.manifestIdentityUnchanged -ne $true) { throw 'Manifest receipt byte mismatch.' }
+            # Independent fixed singleton grammar oracle, deliberately not a general YAML parser.
+            # Compare every nonempty line in order; unknown/duplicate fields and extra installers
+            # are refused even if the altered bytes are accompanied by a newly computed digest.
+            $expected = @(
+              '# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.10.0.schema.json'
+              "PackageIdentifier: 'SemperSupra.WinInspect'"
+              "PackageVersion: '$($candidate.packageVersion)'"
+              "PackageLocale: 'en-US'"
+              "Publisher: 'Mark E. DeYoung'"
+              "PackageName: 'WinInspect'"
+              "License: 'PolyForm-Noncommercial-1.0.0'"
+              "ShortDescription: 'Window inspection and automation tool for Windows and Wine.'"
+              "InstallerType: 'zip'"
+              "NestedInstallerType: 'portable'"
+              'NestedInstallerFiles:'
+              "- RelativeFilePath: 'App\WinInspect\wininspect.exe'"
+              "  PortableCommandAlias: 'wininspect'"
+              "- RelativeFilePath: 'App\WinInspect\wininspectd.exe'"
+              "  PortableCommandAlias: 'wininspectd'"
+              "- RelativeFilePath: 'App\WinInspect\wininspect-gui.exe'"
+              "  PortableCommandAlias: 'wininspect-gui'"
+              'Installers:'
+              "- Architecture: 'x64'"
+              "  InstallerUrl: '$($candidate.portableUrl)'"
+              "  InstallerSha256: $($candidate.portableSha256)"
+              "ManifestType: 'singleton'"
+              'ManifestVersion: 1.10.0'
+            )
+            $actual = @([IO.File]::ReadAllLines($path) | Where-Object { $_ -cne '' })
+            if ($actual.Count -ne $expected.Count) { throw 'Candidate singleton manifest structure mismatch.' }
+            for ($i = 0; $i -lt $expected.Count; $i++) {
+              if ($actual[$i] -cne $expected[$i]) { throw "Candidate singleton manifest field mismatch (line $($i + 1))." }
+            }
+            if ($receipt.manifestVersion -cne '1.10.0' -or
+                ($receipt.checks.aliasesPresent -join '|') -cne 'wininspect.exe|wininspectd.exe|wininspect-gui.exe') {
+              throw 'Native receipt manifest schema or alias mismatch.'
+            }
+          }
+          function Expect-ManifestRejection($name, $path, $receipt, $candidate) {
+            $rejected = $false
+            try { Assert-Manifest $path $receipt $candidate } catch { $rejected = $true }
+            if (!$rejected) { throw "Manifest negative test accepted: $name" }
+            Write-Host "Rejected manifest mismatch: $name"
+          }
+          $candidate = Get-Content -Raw -LiteralPath 'candidate-identity.json' | ConvertFrom-Json
+          $receipt = Get-Content -Raw -LiteralPath "wininspect-${env:TEST_TAG}-client-lifecycle.json" | ConvertFrom-Json
+          $path = Join-Path $env:GITHUB_WORKSPACE "candidate-wininspect-${env:TEST_TAG}-manifest.yaml"
+          Assert-Manifest $path $receipt $candidate
+          $original = [IO.File]::ReadAllText($path)
+          $scratch = Join-Path $env:RUNNER_TEMP ('candidate-manifest-negative-' + [guid]::NewGuid().ToString('N') + '.yaml')
+          try {
+            # Same semantics but different bytes must not inherit the original lifecycle verdict.
+            [IO.File]::WriteAllText($scratch, $original + [Environment]::NewLine)
+            Expect-ManifestRejection 'changed bytes, original digest' $scratch $receipt $candidate
+            $cases = @(
+              @{name='ID'; old="PackageIdentifier: 'SemperSupra.WinInspect'"; new="PackageIdentifier: 'Example.Other'"}
+              @{name='version'; old="PackageVersion: '$($candidate.packageVersion)'"; new="PackageVersion: '0.4.2'"}
+              @{name='URL'; old=$candidate.portableUrl; new=($candidate.portableUrl + '?changed=1')}
+              @{name='artifact hash'; old=$candidate.portableSha256; new=('0' * 64)}
+              @{name='alias'; old="PortableCommandAlias: 'wininspectd'"; new="PortableCommandAlias: 'changed'"}
+              @{name='archive path'; old="RelativeFilePath: 'App\WinInspect\wininspectd.exe'"; new="RelativeFilePath: 'App\WinInspect\changed.exe'"}
+              @{name='architecture'; old="Architecture: 'x64'"; new="Architecture: 'arm64'"}
+              @{name='duplicate field'; old="PackageIdentifier: 'SemperSupra.WinInspect'"; new=("PackageIdentifier: 'SemperSupra.WinInspect'" + [Environment]::NewLine + "PackageIdentifier: 'Example.Other'")}
+            )
+            foreach ($case in $cases) {
+              $changed = $original.Replace($case.old, $case.new)
+              if ($changed -ceq $original) { throw "Negative fixture mutation ineffective: $($case.name)" }
+              [IO.File]::WriteAllText($scratch, $changed)
+              $negative = $receipt | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+              $negative.manifestSha256 = (Get-FileHash -LiteralPath $scratch -Algorithm SHA256).Hash.ToLowerInvariant()
+              $negative.manifestByteCount = (Get-Item -LiteralPath $scratch).Length
+              Expect-ManifestRejection $case.name $scratch $negative $candidate
+            }
+          } finally {
+            if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Force }
+          }
+          Write-Host "Native candidate manifest identity bound: $($receipt.manifestSha256)"
 
       - name: Diagnose NSIS-through-WinGet compatibility
         if: github.event_name == 'workflow_dispatch' && inputs.workset_id == 'manual'
@@ -189,6 +277,7 @@ jobs:
           path: |
             wininspect-${{ steps.candidate.outputs.tag }}-client-lifecycle.json
             candidate-identity.json
+            candidate-wininspect-${{ steps.candidate.outputs.tag }}-manifest.yaml
           if-no-files-found: error
           retention-days: 30
 
