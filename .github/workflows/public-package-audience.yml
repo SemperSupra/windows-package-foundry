@@ -5,6 +5,7 @@ on:
       - 'scripts/New-PublicPackageProjection.ps1'
       - 'scripts/Test-PublicFoundry.ps1'
       - 'tests/fixtures/public-package.json'
+      - 'tests/Test-PublicAudienceBrowser.py'
       - '.github/workflows/public-package-audience.yml'
   workflow_dispatch:
 permissions:
@@ -24,3 +25,55 @@ jobs:
       - name: Synthetic projection and audience contract
         shell: pwsh
         run: ./scripts/Test-PublicFoundry.ps1
+      - name: Materialize allowlisted synthetic audience fixture only
+        if: runner.os == 'Linux'
+        shell: pwsh
+        env:
+          FIXTURE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fixture = './tests/fixtures/public-package.json'
+          $model = Get-Content -LiteralPath $fixture -Raw | ConvertFrom-Json
+          if ($model.package.slug -cne 'fixture-app' -or
+              $model.package.release.repository -cne 'example/project' -or
+              $model.package.identity.id -cne 'Example.FixtureApp' -or
+              $model.package.artifacts.installer.sha256 -cne ('a' * 64) -or
+              $model.package.artifacts.portable.sha256 -cne ('b' * 64) -or
+              $model.package.identity.description -notlike 'SYNTHETIC TEST ONLY:*') {
+            throw 'Only the explicitly synthetic fixture can enter this artifact.'
+          }
+          $projection = Join-Path $env:RUNNER_TEMP 'synthetic-projection'
+          $bundle = Join-Path $env:RUNNER_TEMP 'public-audience-fixture-test-only'
+          if ((Test-Path -LiteralPath $projection) -or (Test-Path -LiteralPath $bundle)) {
+            throw 'Expected fresh synthetic output paths.'
+          }
+          ./scripts/New-PublicPackageProjection.ps1 -InputPath $fixture -OutputRoot $projection
+          $files = [ordered]@{}
+          foreach ($relative in @(
+              'site/packages/fixture-app/index.html',
+              'catalog/v1/catalog.json',
+              'catalog/v1/packages/fixture-app.json'
+          )) {
+            $destination = Join-Path $bundle $relative
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+            Copy-Item -LiteralPath (Join-Path $projection $relative) -Destination $destination
+            $files[$relative] = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
+          }
+          Set-Content -LiteralPath (Join-Path $bundle 'TEST-FIXTURE-ONLY.txt') -Encoding utf8NoBOM -Value 'SYNTHETIC TEST ONLY. Never install, publish, or follow fixture links. No installer manifests are included; dummy approval states are not actual authority.'
+          $receipt = [ordered]@{
+            schemaVersion = 1
+            scope = 'synthetic-audience-fixture-test-only'
+            headSha = $env:FIXTURE_HEAD_SHA
+            checkoutSha = (git rev-parse HEAD)
+            runId = $env:GITHUB_RUN_ID
+            files = $files
+          }
+          Set-Content -LiteralPath (Join-Path $bundle 'fixture-receipt.json') -Encoding utf8NoBOM -Value ($receipt | ConvertTo-Json -Depth 4)
+      - name: Upload synthetic HTML and JSON only (never install or publish)
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: public-audience-fixture-test-only
+          path: ${{ runner.temp }}/public-audience-fixture-test-only
+          if-no-files-found: error
+          retention-days: 7
