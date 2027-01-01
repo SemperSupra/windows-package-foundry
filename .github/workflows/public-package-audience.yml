@@ -1,0 +1,26 @@
+name: Public package audience fixture
+on:
+  pull_request:
+    paths:
+      - 'scripts/New-PublicPackageProjection.ps1'
+      - 'scripts/Test-PublicFoundry.ps1'
+      - 'tests/fixtures/public-package.json'
+      - '.github/workflows/public-package-audience.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  synthetic-catalog:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Synthetic projection and audience contract
+        shell: pwsh
+        run: ./scripts/Test-PublicFoundry.ps1
