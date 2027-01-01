@@ -114,6 +114,57 @@ if ($wingetArtifact -notin @('installer', 'portable')) {
     throw "package.clients.winget.artifact must be 'installer' or 'portable'."
 }
 
+# Identifiers are used in paths, native commands and rendered HTML. Reject
+# traversal, controls, reserved Windows device names and trailing dots before output.
+function Assert-SafeSegment([string] $Value, [string] $Pattern, [string] $Field) {
+    if ($Value -notmatch $Pattern -or $Value.EndsWith('.') -or
+        $Value -match '\A(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|\z)') {
+        throw "Unsafe package identity or version: $Field."
+    }
+}
+Assert-SafeSegment $slug '\A[A-Za-z0-9][A-Za-z0-9_-]*\z' 'slug'
+Assert-SafeSegment $scoopId '\A[A-Za-z0-9][A-Za-z0-9_.-]*\z' 'Scoop id'
+Assert-SafeSegment $chocoId '\A[A-Za-z0-9][A-Za-z0-9_.-]*\z' 'Chocolatey id'
+Assert-SafeSegment $wingetId '\A[A-Za-z0-9][A-Za-z0-9_.-]*\z' 'WinGet id'
+Assert-SafeSegment $version '\A[A-Za-z0-9][A-Za-z0-9_.+-]*\z' 'version'
+$releaseRepo = [string]$model.package.release.repository
+$releaseTag = [string]$model.package.release.tag
+if ($releaseRepo -notmatch '\A[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\z' -or
+    $releaseTag -notmatch '\A[A-Za-z0-9][A-Za-z0-9_.+-]*\z' -or
+    [string]$model.package.release.releaseUrl -cne "https://github.com/$releaseRepo/releases/tag/$releaseTag") {
+    throw 'Release URL does not match the declared release identity.'
+}
+foreach ($artifact in @($model.package.artifacts.installer, $model.package.artifacts.portable)) {
+    $artifactName = [string]$artifact.name
+    Assert-SafeSegment $artifactName '\A[A-Za-z0-9][A-Za-z0-9_.+-]*\z' 'artifact name'
+    if ([string]$artifact.url -cne "https://github.com/$releaseRepo/releases/download/$releaseTag/$artifactName") {
+        throw 'Artifact URL does not match the declared release identity.'
+    }
+}
+
+# One derived interface description drives both the first-level catalog and
+# the human instructions. Paths are explicit bring-up modes, not remote services.
+$interfaces = @(
+    [ordered]@{
+        client = 'scoop'; label = 'Scoop'; mode = 'git-bucket'; artifact = 'portable'
+        prerequisite = 'Add the reviewed Foundry Scoop bucket under the name semper-supra.'
+        installCommand = "scoop install semper-supra/$scoopId"
+        limitation = 'Requires an approved generated bucket.'
+    },
+    [ordered]@{
+        client = 'winget'; label = 'WinGet'; mode = 'local-manifest'; artifact = $wingetArtifact
+        prerequisite = 'Use a reviewed local Foundry checkout and enable local manifests as documented by WinGet.'
+        installCommand = "winget install --manifest `"<foundry>/distribution/winget/$wingetId/$version/$wingetId.yaml`""
+        limitation = 'Replace <foundry> with the local checkout path. This is not a WinGet REST source.'
+    },
+    [ordered]@{
+        client = 'chocolatey'; label = 'Chocolatey'; mode = 'local-folder'; artifact = 'installer'
+        prerequisite = 'Pack the reviewed generated Chocolatey source into a local package feed.'
+        installCommand = "choco install $chocoId --source `"<foundry>/chocolatey/feed`""
+        limitation = 'Replace <foundry> with the local checkout path. The local feed must exist; no remote HTTP feed is implied.'
+    }
+)
+
 $paths = @(
     'catalog/v1/packages',
     'bucket',
@@ -130,6 +181,7 @@ Set-Content -LiteralPath (Join-Path $OutputRoot "catalog/v1/packages/$slug.json"
 
 $catalog = [ordered]@{
     schemaVersion = 1
+    interfaceSchemaVersion = 1
     packages = @(
         [ordered]@{
             slug = $slug
@@ -142,6 +194,7 @@ $catalog = [ordered]@{
                 promotion = [string]$model.package.state.promotion
             }
             detail = "packages/$slug.json"
+            interfaces = $interfaces
         }
     )
 }
@@ -255,21 +308,57 @@ Set-Content -LiteralPath (Join-Path $OutputRoot "chocolatey/packages/$chocoId/to
 
 $name = Escape-Html ([string]$model.package.identity.name)
 $description = Escape-Html ([string]$model.package.identity.description)
+$displayVersion = Escape-Html $version
 $sourceSha = Escape-Html ([string]$model.package.release.sourceSha)
 $installerSha = Escape-Html ([string]$model.package.artifacts.installer.sha256)
 $portableSha = Escape-Html ([string]$model.package.artifacts.portable.sha256)
 $releaseUrl = Escape-Html ([string]$model.package.release.releaseUrl)
-$scoopCommand = "scoop install semper-supra/$scoopId"
-$wingetCommand = "winget install --manifest <foundry>/distribution/winget/$wingetId/$version"
-$chocoCommand = "choco install $chocoId --source <foundry>/chocolatey/feed"
+$publisher = Escape-Html ([string]$model.package.identity.publisher)
+$license = Escape-Html ([string]$model.package.identity.license)
+$interfaceHtml = ($interfaces | ForEach-Object {
+    @"
+<section aria-labelledby="client-$($_.client)">
+<h3 id="client-$($_.client)">$(Escape-Html $_.label)</h3>
+<p>$(Escape-Html $_.prerequisite)</p>
+<pre><code>$(Escape-Html $_.installCommand)</code></pre>
+<p>$(Escape-Html $_.limitation)</p>
+</section>
+"@
+}) -join "`n"
 $html = @"
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>$name $version - Windows Package Foundry</title></head>
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>$name $displayVersion - Windows Package Foundry</title>
+<style>
+body { font: 1rem/1.6 system-ui, sans-serif; margin: 0; color: #17202a; background: #fff; }
+main { max-width: 52rem; margin: auto; padding: 1.5rem; }
+a { color: #174b84; } a:focus-visible, summary:focus-visible { outline: 3px solid #174b84; outline-offset: 3px; }
+.skip { position: absolute; left: 1rem; top: -5rem; } .skip:focus { top: 0; padding: .5rem; background: #fff; }
+nav { display: flex; flex-wrap: wrap; gap: 1rem; }
+section { margin-block: 1.5rem; } pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #eef1f4; padding: .9rem; }
+code { overflow-wrap: anywhere; } details { border: 1px solid #c1cbd2; padding: 1rem; margin-block: 1rem; } summary { cursor: pointer; font-weight: 600; }
+dt { font-weight: 600; } dd { margin-inline-start: 0; margin-bottom: .5rem; }
+</style>
+</head>
 <body>
-<main>
-<h1>$name <small>$version</small></h1>
+<a class="skip" href="#main">Skip to package</a>
+<main id="main">
+<h1>$name <small>$displayVersion</small></h1>
 <p>$description</p>
+<p><strong>Approved distribution metadata</strong> — provenance, client lifecycle and promotion approved for this model.</p>
+<p>Publisher: $publisher · License: $license</p>
+<nav aria-label="Package information"><a href="#install">Install</a><a href="#trust">Trust and evidence</a><a href="#structured">Automation and agents</a></nav>
+<section id="install" aria-labelledby="install-heading">
+<h2 id="install-heading">Install</h2>
+<p>Choose your package manager. Complete its prerequisite before running the native command.</p>
+$interfaceHtml
+</section>
+<section id="trust" aria-labelledby="trust-heading">
+<h2 id="trust-heading">Trust and evidence</h2>
+<p><a href="$releaseUrl">Immutable product release</a>. Verify the release evidence and hashes before relying on it for high-assurance use.</p>
+<details><summary>Show source identity and artifact checksums</summary>
 <dl>
 <dt>Provenance</dt><dd>approved</dd>
 <dt>Lifecycle</dt><dd>approved</dd>
@@ -278,12 +367,15 @@ $html = @"
 <dt>Installer SHA-256</dt><dd><code>$installerSha</code></dd>
 <dt>Portable SHA-256</dt><dd><code>$portableSha</code></dd>
 </dl>
-<h2>Install</h2>
-<h3>Scoop</h3><pre><code>$(Escape-Html $scoopCommand)</code></pre>
-<h3>WinGet local manifest</h3><pre><code>$(Escape-Html $wingetCommand)</code></pre>
-<h3>Chocolatey local feed</h3><pre><code>$(Escape-Html $chocoCommand)</code></pre>
-<p><a href="$releaseUrl">Immutable product release</a></p>
-<p>This page is generated convenience data. Verify the release evidence and hashes before relying on it for high-assurance use.</p>
+</details>
+</section>
+<section id="structured" aria-labelledby="structured-heading">
+<h2 id="structured-heading">Automation and agents</h2>
+<p>Use the generated versioned JSON catalog at <code>catalog/v1/catalog.json</code> in the projection root to discover package identity, state, client modes, prerequisites and commands. Follow its <code>detail</code> field for release and hash evidence. Do not scrape this page or infer remote-source support.</p>
+<details><summary>Show machine-readable contract</summary>
+<p>Catalog schema version 1; interface schema version 1. Read the selected client mode, prerequisite and limitation before using its install command. Missing or unsupported modes require a separate qualification; this page does not grant authority.</p>
+</details>
+</section>
 </main>
 </body>
 </html>
