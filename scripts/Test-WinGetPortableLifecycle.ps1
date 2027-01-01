@@ -10,6 +10,7 @@ param(
     [Parameter(Mandatory)][string] $License,
     [Parameter(Mandatory)][string] $Description,
     [string] $EvidencePath = (Join-Path $PWD 'winget-portable-lifecycle-evidence.json'),
+    [string] $ManifestEvidencePath,
     [int] $OperationTimeoutSeconds = 90,
     [int] $CleanupTimeoutSeconds = 15
 )
@@ -22,6 +23,10 @@ if ($PortableSha256 -notmatch '^[0-9a-fA-F]{64}$') { throw 'PortableSha256 must 
 if ($PortableUrl -notmatch '^https://github\.com/[^/]+/[^/]+/releases/download/') { throw 'PortableUrl must be an immutable GitHub Release download URL.' }
 if ($OperationTimeoutSeconds -lt 30 -or $OperationTimeoutSeconds -gt 600) { throw 'OperationTimeoutSeconds must be between 30 and 600 seconds.' }
 if ($CleanupTimeoutSeconds -lt 1 -or $CleanupTimeoutSeconds -gt 60) { throw 'CleanupTimeoutSeconds must be between 1 and 60 seconds.' }
+if ($ManifestEvidencePath) {
+    if ([IO.Path]::GetFullPath($ManifestEvidencePath) -ieq [IO.Path]::GetFullPath($EvidencePath) -or
+        (Test-Path -LiteralPath $ManifestEvidencePath)) { throw 'Manifest evidence destination must be distinct and new.' }
+}
 
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ('foundry-winget-portable-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $work | Out-Null
@@ -81,6 +86,11 @@ function Wait-PortableRemoved {
     throw "Portable aliases remained after uninstall: $($remaining -join ', ')"
 }
 
+function Assert-ManifestUnchanged([string] $Path, [string] $ExpectedSha256) {
+    $observed = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($observed -cne $ExpectedSha256) { throw 'Lifecycle manifest bytes changed.' }
+}
+
 function YamlQuote([string] $Value) { return "'" + $Value.Replace("'", "''") + "'" }
 
 try {
@@ -133,16 +143,23 @@ try {
         "ManifestVersion: $manifestVersion"
     ) -join "`n"
     Set-Content -LiteralPath $manifestPath -Value ($manifest + "`n") -Encoding utf8NoBOM
+    $manifestDigest = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $manifestByteCount = (Get-Item -LiteralPath $manifestPath).Length
 
+    Assert-ManifestUnchanged $manifestPath $manifestDigest
     Invoke-BoundedProcess -FilePath $winget.Source -Operation 'winget-validate-portable' -Arguments @('validate','--manifest',$manifestPath,'--disable-interactivity')
+    Assert-ManifestUnchanged $manifestPath $manifestDigest
     Invoke-BoundedProcess -FilePath $winget.Source -Operation 'winget-install-portable' -Arguments @('install','--manifest',$manifestPath,'--accept-package-agreements','--accept-source-agreements','--disable-interactivity')
     Assert-PortableInstalled
 
+    Assert-ManifestUnchanged $manifestPath $manifestDigest
     Invoke-BoundedProcess -FilePath $winget.Source -Operation 'winget-repeat-install-portable' -Arguments @('install','--manifest',$manifestPath,'--accept-package-agreements','--accept-source-agreements','--disable-interactivity')
     Assert-PortableInstalled
 
+    Assert-ManifestUnchanged $manifestPath $manifestDigest
     Invoke-BoundedProcess -FilePath $winget.Source -Operation 'winget-uninstall-portable' -Arguments @('uninstall','--manifest',$manifestPath,'--purge','--accept-source-agreements','--disable-interactivity')
     $cleanupMs = Wait-PortableRemoved
+    Assert-ManifestUnchanged $manifestPath $manifestDigest
 
     $evidence = [ordered]@{
         schemaVersion = 1
@@ -167,6 +184,15 @@ try {
         }
         cleanupConvergenceMilliseconds = [math]::Round($cleanupMs, 1)
         verdict = 'passed'
+    }
+    if ($ManifestEvidencePath) {
+        # Only export the exact tested bytes after successful native lifecycle and cleanup.
+        # This is candidate-only evidence, not an approved distribution projection.
+        Copy-Item -LiteralPath $manifestPath -Destination $ManifestEvidencePath
+        Assert-ManifestUnchanged $ManifestEvidencePath $manifestDigest
+        $evidence['manifestSha256'] = $manifestDigest
+        $evidence['manifestByteCount'] = $manifestByteCount
+        $evidence.checks['manifestIdentityUnchanged'] = $true
     }
     $evidence | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $EvidencePath -Encoding utf8NoBOM
     Write-Host "WinGet portable lifecycle proof passed; evidence: $EvidencePath"
