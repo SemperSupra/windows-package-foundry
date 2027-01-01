@@ -10,6 +10,7 @@ import io
 import json
 from pathlib import Path
 import re
+import stat
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -76,7 +77,12 @@ def verify_package(data, subject, package_id):
         need(manifest in names and TOOLS.issubset(names), "missing package manifest or payload")
         for entry in members:
             n = entry.filename
-            need(not entry.is_dir() and not (entry.flag_bits & 1), "unexpected ZIP entry")
+            need(entry.orig_filename == n, "ambiguous ZIP member name")
+            need(not entry.is_dir() and not (entry.flag_bits & 1) and not (entry.external_attr & 0x10),
+                 "unexpected ZIP entry")
+            if entry.create_system == 3:
+                kind = stat.S_IFMT(entry.external_attr >> 16)
+                need(kind in (0, stat.S_IFREG), "nonregular ZIP member")
             # Permit only NuGet container metadata and the four known fixture files.
             need(n in TOOLS or n in {manifest, "[Content_Types].xml", "_rels/.rels"} or
                  re.fullmatch(r"package/services/metadata/core-properties/[0-9a-fA-F-]+\.psmdcp", n),
@@ -224,6 +230,48 @@ class Tests(unittest.TestCase):
 
     def test_unexpected_package_member_rehashed(self):
         self.patch_zip(lambda e: e.update({"tools/chocolateyInstall.ps1": b"not fixture"}))
+        with self.assertRaises(ValueError): self.verify()
+
+    def test_symlink_encoded_member_rehashed(self):
+        path = self.root / f"{ID}.1.0.0.nupkg"
+        with zipfile.ZipFile(path) as old:
+            entries = {name: old.read(name) for name in old.namelist()}
+        with zipfile.ZipFile(path, "w") as new:
+            for name, data in entries.items():
+                entry = zipfile.ZipInfo(name)
+                entry.create_system = 3
+                if name == "tools/first.exe":
+                    entry.external_attr = (stat.S_IFLNK | 0o777) << 16
+                new.writestr(entry, data)
+        self.mutate_receipt(lambda doc: doc["packages"][0].update(sha256=sha(path.read_bytes())))
+        with self.assertRaises(ValueError): self.verify()
+
+    def test_directory_attribute_rehashed(self):
+        path = self.root / f"{ID}.1.0.0.nupkg"
+        with zipfile.ZipFile(path) as old:
+            entries = {name: old.read(name) for name in old.namelist()}
+        with zipfile.ZipFile(path, "w") as new:
+            for name, data in entries.items():
+                entry = zipfile.ZipInfo(name)
+                entry.create_system = 0
+                if name == "tools/first.exe":
+                    entry.external_attr = 0x10
+                new.writestr(entry, data)
+        self.mutate_receipt(lambda doc: doc["packages"][0].update(sha256=sha(path.read_bytes())))
+        with self.assertRaises(ValueError): self.verify()
+
+    def test_nul_suffix_rehashed(self):
+        path = self.root / f"{ID}.1.0.0.nupkg"
+        with zipfile.ZipFile(path) as old:
+            entries = {name: old.read(name) for name in old.namelist()}
+        with zipfile.ZipFile(path, "w") as new:
+            for name, data in entries.items():
+                new.writestr(name + "Xshadow" if name == "tools/first.exe" else name, data)
+        data = path.read_bytes()
+        # Change the same-length name in the local and central ZIP headers.
+        self.assertEqual(data.count(b"tools/first.exeXshadow"), 2)
+        path.write_bytes(data.replace(b"tools/first.exeXshadow", b"tools/first.exe\x00shadow"))
+        self.mutate_receipt(lambda doc: doc["packages"][0].update(sha256=sha(path.read_bytes())))
         with self.assertRaises(ValueError): self.verify()
 
     def test_zip_digest_change(self):
