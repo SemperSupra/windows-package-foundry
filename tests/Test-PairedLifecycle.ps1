@@ -251,3 +251,63 @@ Invoke-IdleUpgrade
 Assert-Pair '1.5.0'
 Remove-TestPair
 Write-Host 'PAIRED LIFECYCLE PASS'
+
+# Retain only the exact disposable synthetic inputs that the lifecycle tested.
+# This directory is never a distribution/feed, never holds a real product, and
+# is materialized only after the parent run has completed every check and cleanup.
+$proof = Join-Path $env:RUNNER_TEMP 'foundry-paired-fixture-test-only'
+if (Test-Path -LiteralPath $proof) { throw 'Fixture evidence path already exists' }
+if ($env:PAIR_FIXTURE_RUNNER -cnotin @('windows-2022','windows-2025') -or
+    $env:FIXTURE_HEAD_SHA -cnotmatch '^[a-f0-9]{40}$' -or
+    $env:GITHUB_RUN_ID -cnotmatch '^[0-9]+$') { throw 'Expected hosted fixture identity' }
+$checkout = (git rev-parse HEAD)
+if ($LASTEXITCODE -ne 0 -or $checkout -cnotmatch '^[a-f0-9]{40}$') { throw 'Checkout identity missing' }
+$versions = @('1.0.0','1.1.0','1.2.0','1.3.0','1.4.0','1.5.0')
+if ($packages.Count -ne $versions.Count -or $expected.Count -ne (2*$versions.Count)) { throw 'Fixture subject count' }
+New-Item -ItemType Directory -Path $proof | Out-Null
+$subjects = @()
+foreach ($v in $versions) {
+    $filename = "$id.$v.nupkg"
+    $from = Join-Path $feed $filename
+    $digest = (Get-FileHash -LiteralPath $from -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($digest -cne $packages[$v].ToLowerInvariant()) { throw 'Tested package bytes changed' }
+    Copy-Item -LiteralPath $from -Destination (Join-Path $proof $filename)
+    if ((Get-FileHash -LiteralPath (Join-Path $proof $filename) -Algorithm SHA256).Hash.ToLowerInvariant() -cne $digest) { throw 'Retained package bytes changed' }
+    $subjects += [ordered]@{
+        version = $v
+        file = $filename
+        sha256 = $digest
+        binaries = [ordered]@{
+            'first.exe' = $expected["first-$v"].ToLowerInvariant()
+            'second.exe' = $expected["second-$v"].ToLowerInvariant()
+        }
+    }
+}
+$receipt = [ordered]@{
+    schemaVersion = 1
+    scope = 'synthetic-local-chocolatey-fixture-test-only'
+    packageId = $id
+    headSha = $env:FIXTURE_HEAD_SHA
+    checkoutSha = $checkout
+    runId = $env:GITHUB_RUN_ID
+    runner = $env:PAIR_FIXTURE_RUNNER
+    scriptSha256 = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    packages = $subjects
+    checks = [ordered]@{
+        initialInstall = 'passed'
+        busyDeferralBothMembers = 'passed'
+        offlineMissingCorruptRefusal = 'passed'
+        repeatUpgrade = 'passed'
+        explicitDowngrade = 'passed'
+        healthFailureRollback = 'passed'
+        restartPersistentQuarantine = 'passed'
+        damagedHistoryRefusal = 'passed'
+        interruptionAfterCompleteInstallRecovery = 'passed'
+        laterUpgrade = 'passed'
+        uninstallCleanup = 'passed'
+    }
+    verdict = 'synthetic-lifecycle-passed-not-promotion'
+}
+$receipt | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $proof 'fixture-receipt.json') -Encoding UTF8
+Set-Content -LiteralPath (Join-Path $proof 'TEST-FIXTURE-ONLY.txt') -Encoding UTF8 -Value 'SYNTHETIC TEST ONLY. Never install outside disposable qualification, publish as a release, or add packages to any feed. Not real product evidence or promotion authority.'
+Write-Host 'PAIRED FIXTURE RECEIPT COMPLETE'
