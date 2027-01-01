@@ -232,15 +232,32 @@ try {
     if ($detail.package.release.version -ne $entry.version -or $detail.package.state.promotion -ne $entry.state.promotion) {
         throw 'Catalog/detail candidate binding drifted.'
     }
-    $badPath = Join-Path $tempRoot 'unsafe.json'
-    $bad = Get-Content -LiteralPath $fixture -Raw | ConvertFrom-Json
-    $bad.package.slug = '../escape'
-    $bad | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $badPath -Encoding utf8NoBOM
-    $rejectedUnsafe = $false
-    try { & $generator -InputPath $badPath -OutputRoot (Join-Path $tempRoot 'unsafe-output') } catch {
-        if ($_.Exception.Message -match 'Unsafe package identity') { $rejectedUnsafe = $true } else { throw }
+    foreach ($case in @('traversal', 'terminal-lf', 'trailing-dot', 'reserved-device', 'different-release', 'different-artifact')) {
+        $badPath = Join-Path $tempRoot "unsafe-$case.json"
+        $bad = Get-Content -LiteralPath $fixture -Raw | ConvertFrom-Json
+        $expectedError = 'Unsafe package identity'
+        switch ($case) {
+            'traversal' { $bad.package.slug = '../escape' }
+            'terminal-lf' { $bad.package.slug = "fixture`n" }
+            'trailing-dot' { $bad.package.clients.chocolatey.id = 'fixture.' }
+            'reserved-device' { $bad.package.clients.scoop.id = 'NUL.exe' }
+            'different-release' {
+                $bad.package.release.releaseUrl = 'https://github.com/example/project/releases/tag/v9.9.9'
+                $expectedError = 'Release URL does not match'
+            }
+            'different-artifact' {
+                $bad.package.artifacts.portable.url = 'https://github.com/example/other/releases/download/v1.2.3/FixturePortable-v1.2.3.zip'
+                $expectedError = 'Artifact URL does not match'
+            }
+        }
+        $bad | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $badPath -Encoding utf8NoBOM
+        $output = Join-Path $tempRoot "unsafe-output-$case"
+        $rejectedUnsafe = $false
+        try { & $generator -InputPath $badPath -OutputRoot $output } catch {
+            if ($_.Exception.Message -match $expectedError) { $rejectedUnsafe = $true } else { throw }
+        }
+        if (-not $rejectedUnsafe -or (Test-Path -LiteralPath $output)) { throw "Unsafe input $case did not fail before emission." }
     }
-    if (-not $rejectedUnsafe -or (Test-Path -LiteralPath (Join-Path $tempRoot 'unsafe-output'))) { throw 'Unsafe identity did not fail before emission.' }
 
     $pendingPath = Join-Path $tempRoot 'pending.json'
     $pending = Get-Content -LiteralPath $fixture -Raw | ConvertFrom-Json
